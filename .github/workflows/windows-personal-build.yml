@@ -1,0 +1,125 @@
+name: Build Windows installer for personal use
+
+# The dedicated fork branch builds the pinned upstream release on a fresh VM.
+# Download the unsigned EXE and SHA256SUMS.txt from the run's installer artifact.
+# Re-run the job to rebuild this version; installed Windows behavior needs a Windows PC.
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/windows-alpha4-installer]
+    paths: [.github/workflows/windows-personal-build.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-personal-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.repository == 'hannancheng/deepseek-harness'
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DSH_SOURCE_COMMIT: da0d9842537f4ce472691d53ad9467eaa5a0b0a8
+      DSH_BUILD_VERSION: 0.2.3-alpha.4
+      DSH_TELEMETRY_DISABLED: '1'
+      DSH_GATE_CONCURRENCY: '2'
+      DSH_GATE_FAIL_FAST: '1'
+      NODE_OPTIONS: --max-old-space-size=6144
+
+    steps:
+      - name: Enable long paths and symlinks
+        run: |
+          git config --global core.longpaths true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" /t REG_DWORD /f /v AllowDevelopmentWithoutDevLicense /d 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config --global core.symlinks true
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: ${{ env.DSH_SOURCE_COMMIT }}
+          path: source
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '24.22.3'
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          package_json_file: source/package.json
+          dest: ${{ runner.temp }}/pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/setup-dotnet@v5.4.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Verify source and prepare unsigned packaging
+        working-directory: source
+        run: |
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($commit -ne $env:DSH_SOURCE_COMMIT) { throw 'Unexpected source commit' }
+          $manifest = Get-Content package.json -Raw | ConvertFrom-Json
+          if ($manifest.version -ne $env:DSH_BUILD_VERSION) { throw 'Unexpected source version' }
+          $python = (Get-Command python.exe -ErrorAction Stop).Source
+          "PYTHON=$python" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          @'
+          DSH_DESKTOP_APP_ID=com.deepseek.dsh
+          DSH_DESKTOP_AUTO_UPDATE_ENV=production
+          DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://harness.deepseek.com
+          DSH_DESKTOP_MANDATORY_UPDATE_CONFIG='{}'
+          DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3
+          DSH_DESKTOP_WINDOWS_PACK_CONCURRENCY=2
+          '@ | Set-Content -Path apps/desktop/.env.windows -Encoding utf8
+
+      - name: Install locked dependencies
+        working-directory: source
+        timeout-minutes: 45
+        run: pnpm install --frozen-lockfile
+
+      - name: Check Windows packaging prerequisites
+        working-directory: source
+        run: pnpm run package:desktop:win:x64:unsigned --check --build-version $env:DSH_BUILD_VERSION
+
+      - name: Build unsigned Windows x64 installer
+        working-directory: source
+        run: pnpm run package:desktop:win:x64:unsigned --build-version $env:DSH_BUILD_VERSION
+
+      - name: Record installer checksum
+        working-directory: source
+        run: |
+          $directory = 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
+          $installer = Join-Path $directory "deepseek-harness-$env:DSH_BUILD_VERSION-win-x64-unsigned.exe"
+          $hash = Get-FileHash -Path $installer -Algorithm SHA256 -ErrorAction Stop
+          "$($hash.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($installer))" | Set-Content -Path (Join-Path $directory 'SHA256SUMS.txt') -Encoding utf8
+          "Built unsigned Windows x64 installer $env:DSH_BUILD_VERSION from $env:DSH_SOURCE_COMMIT. Installation on a Windows PC remains unverified." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Retain installer and checksum
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: deepseek-harness-${{ env.DSH_BUILD_VERSION }}-windows-x64-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            source/apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/*.exe
+            source/apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/SHA256SUMS.txt
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Retain packaging diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: windows-personal-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: source/apps/desktop/.desktop-build/packaging-runs/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
